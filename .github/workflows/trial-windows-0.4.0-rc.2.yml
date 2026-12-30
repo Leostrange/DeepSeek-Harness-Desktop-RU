@@ -1,0 +1,49 @@
+name: Trial Windows package 0.4.0-rc.2
+on:
+  push:
+    branches: [work/test-windows-0.4.0-rc.2]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Checkout pinned official source
+        uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: 29eacede0b60be1d4943f53ab40854d55a207ffd
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Create isolated test configuration
+        shell: pwsh
+        run: |
+          @'
+          DSH_DESKTOP_APP_ID=org.leostrange.dsh.trial
+          DSH_DESKTOP_AUTO_UPDATE_ENV=test
+          DOWNLOAD_TEST_ORIGIN=https://example.com
+          DOWNLOAD_TEST_RELEASE_ID=8c48a8d2439c4019b9f021d45258f177
+          DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://example.com
+          DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{"allowedAuthOrigins":["https://example.com"]}'
+          '@ | Set-Content -Encoding utf8 apps/desktop/.env.windows
+      - name: Check packaging
+        run: pnpm --dir apps/desktop exec tsx scripts/package-target.ts win-x64 --unsigned --check
+      - name: Build unsigned test installer
+        run: pnpm run package:desktop:win:x64:unsigned
+      - name: Upload trial package
+        uses: actions/upload-artifact@v4
+        with:
+          name: trial-windows-0.4.0-rc.2
+          path: |
+            apps/desktop/.desktop-build/**/*.exe
+            apps/desktop/dist/**/*.exe
+          if-no-files-found: error
+          retention-days: 7
