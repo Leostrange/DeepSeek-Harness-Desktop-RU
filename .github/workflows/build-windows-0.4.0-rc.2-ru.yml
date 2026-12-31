@@ -22,7 +22,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.24.0'
-      - name: Apply Russian localization polish
+      - name: Apply Russian localization polish and GitHub Releases auto-update
         shell: pwsh
         run: |
           @'
@@ -89,7 +89,32 @@ jobs:
             ]
           );
 
-          console.log("Russian localization patch applied successfully.");
+          // 5. Configure GitHub Releases generic auto-update feed (resources/app-update.yml)
+          fs.writeFileSync(
+            "apps/desktop/resources/app-update.yml",
+            [
+              "provider: generic",
+              "url: https://github.com/Leostrange/DeepSeek-Harness-Desktop-RU/releases/latest/download/",
+              "channel: stable",
+              "updaterCacheDirName: '@deepseek-aidsh-desktop-updater'",
+              ""
+            ].join("\n"),
+            "utf8"
+          );
+
+          const ebPath = "apps/desktop/scripts/electron-builder-config.mjs";
+          const ebSrc = fs.readFileSync(ebPath, "utf8");
+          const trayLine = "...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/tray-windows.ico', import.meta.url)), to: 'tray.ico' }] : []),";
+          if (!ebSrc.includes(trayLine)) {
+            throw new Error("Expected tray-windows.ico extraResources line not found in " + ebPath);
+          }
+          const updatedEb = ebSrc.replace(
+            trayLine,
+            trayLine + "\n      ...(packagesWindows ? [{ from: fileURLToPath(new URL('../resources/app-update.yml', import.meta.url)), to: 'app-update.yml' }] : []),"
+          );
+          fs.writeFileSync(ebPath, updatedEb, "utf8");
+
+          console.log("Russian localization polish and GitHub Releases auto-update config applied successfully.");
           '@ | node --input-type=commonjs -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git status --short
@@ -101,6 +126,7 @@ jobs:
         run: |
           @'
           DSH_DESKTOP_APP_ID=com.leostrange.deepseek-harness-ru
+          DSH_DESKTOP_UPDATE_CHANNEL=stable
           DSH_DESKTOP_AUTO_UPDATE_ENV=test
           DOWNLOAD_TEST_ORIGIN=https://example.invalid
           DOWNLOAD_TEST_RELEASE_ID=ecc06db810fa7816f1c8120e99b140b9
