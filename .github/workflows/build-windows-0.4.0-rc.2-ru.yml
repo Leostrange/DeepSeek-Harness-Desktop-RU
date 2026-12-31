@@ -126,7 +126,6 @@ jobs:
         run: |
           @'
           DSH_DESKTOP_APP_ID=com.leostrange.deepseek-harness-ru
-          DSH_DESKTOP_UPDATE_CHANNEL=stable
           DSH_DESKTOP_AUTO_UPDATE_ENV=test
           DOWNLOAD_TEST_ORIGIN=https://example.invalid
           DOWNLOAD_TEST_RELEASE_ID=ecc06db810fa7816f1c8120e99b140b9
