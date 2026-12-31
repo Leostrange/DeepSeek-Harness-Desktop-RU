@@ -1,0 +1,123 @@
+name: Build Windows package 0.4.0-rc.2 RU
+on:
+  push:
+    branches: [work/build-windows-0.4.0-rc.2-ru]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Checkout pinned official source
+        uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: 29eacede0b60be1d4943f53ab40854d55a207ffd
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+      - name: Apply Russian localization polish
+        shell: pwsh
+        run: |
+          @'
+          const fs = require("fs");
+
+          // 1. Add missing ru.json for @deepseek-ai/cordis-plugin-timer
+          fs.writeFileSync(
+            "vendor/timer/locale/ru.json",
+            JSON.stringify({
+              meta: {
+                title: "Таймер",
+                description: "Предоставляет другим плагинам отложенное и периодическое выполнение."
+              }
+            }, null, 2) + "\n",
+            "utf8"
+          );
+
+          function patchRuBlock(filePath, startMarker, endMarker, replacements) {
+            const src = fs.readFileSync(filePath, "utf8");
+            const start = src.indexOf(startMarker);
+            if (start === -1) throw new Error("Start marker not found in " + filePath);
+            const end = src.indexOf(endMarker, start);
+            if (end === -1) throw new Error("End marker not found in " + filePath);
+            let block = src.slice(start, end);
+            for (const [from, to] of replacements) {
+              if (!block.includes(from)) {
+                throw new Error("Pattern not found in RU block of " + filePath + ": " + from);
+              }
+              block = block.replace(from, to);
+            }
+            fs.writeFileSync(filePath, src.slice(0, start) + block + src.slice(end), "utf8");
+          }
+
+          // 2. ui-conversation RU polish (non-brand strings)
+          patchRuBlock(
+            "packages/client/ui-conversation/src/client/locales.ts",
+            "export const ru = {",
+            "export const pt = {",
+            [
+              ["'tool.preparing.content': '{kilobytes}KB'", "'tool.preparing.content': '{kilobytes} КБ'"],
+              ["'row.input': 'IN'", "'row.input': 'ВВОД'"],
+              ["'row.output': 'OUT'", "'row.output': 'ВЫВОД'"]
+            ]
+          );
+
+          // 3. ui-model-selection RU polish
+          patchRuBlock(
+            "packages/client/ui-model-selection/src/client/locales.ts",
+            "export const ru = {",
+            "export const pt = {",
+            [
+              ["'trigger.team': 'Team'", "'trigger.team': 'Команда'"]
+            ]
+          );
+
+          // 4. cua actions RU polish
+          patchRuBlock(
+            "packages/computer-use/cua/src/client/actions/locales.ts",
+            "export const ru: Dictionary = {",
+            "export const pt:",
+            [
+              ["'row.input': 'IN'", "'row.input': 'ВВОД'"],
+              ["'row.output': 'OUT'", "'row.output': 'ВЫВОД'"]
+            ]
+          );
+
+          console.log("Russian localization patch applied successfully.");
+          '@ | node --input-type=commonjs -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git status --short
+          git diff
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Create release Windows configuration (same appId as 0.2.0-rc.2)
+        shell: pwsh
+        run: |
+          @'
+          DSH_DESKTOP_APP_ID=com.leostrange.deepseek-harness-ru
+          DSH_DESKTOP_AUTO_UPDATE_ENV=test
+          DOWNLOAD_TEST_ORIGIN=https://example.invalid
+          DOWNLOAD_TEST_RELEASE_ID=ecc06db810fa7816f1c8120e99b140b9
+          DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://example.invalid
+          DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{"allowedAuthOrigins":["https://example.invalid"]}'
+          '@ | Set-Content -Encoding utf8 apps/desktop/.env.windows
+      - name: Check packaging
+        run: pnpm --dir apps/desktop exec tsx scripts/package-target.ts win-x64 --unsigned --check
+      - name: Build unsigned Windows installer
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+        run: pnpm run package:desktop:win:x64:unsigned
+      - name: Upload Windows RU package
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-0.4.0-rc.2-ru
+          path: apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/deepseek-harness-0.4.0-rc.2-win-x64-unsigned.exe
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
