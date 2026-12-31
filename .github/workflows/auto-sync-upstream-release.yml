@@ -1,0 +1,277 @@
+name: Auto-sync upstream DeepSeek Harness releases (Windows RU)
+
+on:
+  schedule:
+    # Check upstream every 6 hours for new releases
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Optional exact upstream tag (e.g. dsh-v0.4.0-rc.2 or dsh-v0.4.1-alpha.1). Leave empty to auto-detect latest.'
+        required: false
+        default: ''
+      include_alpha:
+        description: 'Include alpha prereleases when auto-detecting'
+        type: boolean
+        required: false
+        default: false
+      force_rebuild:
+        description: 'Rebuild even if a matching v<version>-ru.* release already exists'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-sync-upstream-windows-ru
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+      upstream_tag: ${{ steps.detect.outputs.upstream_tag }}
+      version: ${{ steps.detect.outputs.version }}
+      release_tag: ${{ steps.detect.outputs.release_tag }}
+    steps:
+      - name: Detect new upstream DeepSeek Harness release
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          INCLUDE_ALPHA: ${{ inputs.include_alpha }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs'
+
+          const upstreamRepo = 'deepseek-ai/deepseek-harness'
+          const localRepo = process.env.GITHUB_REPOSITORY
+          const headers = {
+            'User-Agent': 'dsh-ru-auto-sync',
+            Authorization: `Bearer ${process.env.GH_TOKEN}`,
+            Accept: 'application/vnd.github+json',
+          }
+
+          async function ghJson(url) {
+            const res = await fetch(url, { headers })
+            if (!res.ok) throw new Error(`GitHub API ${res.status} for ${url}: ${await res.text()}`)
+            return res.json()
+          }
+
+          const inputTag = (process.env.INPUT_TAG || '').trim()
+          const includeAlpha = process.env.INCLUDE_ALPHA === 'true'
+          const forceRebuild = process.env.FORCE_REBUILD === 'true'
+
+          let chosenTag = inputTag
+          if (!chosenTag) {
+            const releases = await ghJson(`https://api.github.com/repos/${upstreamRepo}/releases?per_page=25`)
+            const candidate = releases.find(r => {
+              if (r.draft) return false
+              if (!/^dsh-v\d+\.\d+\.\d+/.test(r.tag_name)) return false
+              if (!includeAlpha && /-alpha\./i.test(r.tag_name)) return false
+              return true
+            })
+            if (!candidate) {
+              console.log('No eligible upstream dsh-v* release found.')
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, 'should_build=false\n')
+              process.exit(0)
+            }
+            chosenTag = candidate.tag_name
+          }
+
+          const version = chosenTag.replace(/^dsh-v/, '').replace(/^v/, '')
+          const localReleases = await ghJson(`https://api.github.com/repos/${localRepo}/releases?per_page=50`)
+          const matching = localReleases
+            .map(r => r.tag_name)
+            .filter(t => t.startsWith(`v${version}-ru.`))
+
+          if (matching.length > 0 && !forceRebuild) {
+            console.log(`Upstream ${chosenTag} (v${version}) already released locally as: ${matching.join(', ')}`)
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'should_build=false\n')
+            process.exit(0)
+          }
+
+          let nextRev = 1
+          for (const t of matching) {
+            const m = t.match(/-ru\.(\d+)$/)
+            if (m) nextRev = Math.max(nextRev, Number(m[1]) + 1)
+          }
+          const releaseTag = `v${version}-ru.${nextRev}`
+
+          console.log(`New build queued: upstream=${chosenTag}, version=${version}, releaseTag=${releaseTag}`)
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `should_build=true\nupstream_tag=${chosenTag}\nversion=${version}\nrelease_tag=${releaseTag}\n`,
+          )
+          EOF
+
+  build-and-release:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Checkout local automation scripts
+        uses: actions/checkout@v4
+        with:
+          path: local-repo
+          sparse-checkout: |
+            scripts/ru-auto-sync
+
+      - name: Checkout upstream DeepSeek Harness release
+        uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ needs.check-upstream.outputs.upstream_tag }}
+          path: upstream
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.24.0'
+
+      - name: Apply Russian localization polish, auto-translate missing strings, and inject app-update.yml
+        working-directory: upstream
+        shell: pwsh
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          RU_REPORT_PATH: ${{ github.workspace }}\ru-translation-report.md
+        run: |
+          node "${{ github.workspace }}\local-repo\scripts\ru-auto-sync\apply-ru-and-update.mjs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git status --short
+
+      - name: Install upstream dependencies
+        working-directory: upstream
+        run: pnpm install --frozen-lockfile
+
+      - name: Configure Windows build environment (preserve com.leostrange.deepseek-harness-ru)
+        working-directory: upstream
+        shell: pwsh
+        run: |
+          @'
+          DSH_DESKTOP_APP_ID=com.leostrange.deepseek-harness-ru
+          DSH_DESKTOP_AUTO_UPDATE_ENV=test
+          DOWNLOAD_TEST_ORIGIN=https://example.invalid
+          DOWNLOAD_TEST_RELEASE_ID=ecc06db810fa7816f1c8120e99b140b9
+          DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=https://example.invalid
+          DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{"allowedAuthOrigins":["https://example.invalid"]}'
+          '@ | Set-Content -Encoding utf8 apps/desktop/.env.windows
+
+      - name: Check packaging
+        working-directory: upstream
+        run: pnpm --dir apps/desktop exec tsx scripts/package-target.ts win-x64 --unsigned --check
+
+      - name: Build Windows installer
+        working-directory: upstream
+        env:
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+        run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Prepare release artifacts (sign if PFX secret configured, generate stable.yml / SHA256SUMS.txt)
+        id: pack
+        shell: pwsh
+        env:
+          WIN_SIGN_PFX_BASE64: ${{ secrets.WIN_SIGN_PFX_BASE64 }}
+          WIN_SIGN_PFX_PASSWORD: ${{ secrets.WIN_SIGN_PFX_PASSWORD }}
+          TARGET_VERSION: ${{ needs.check-upstream.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = "${{ github.workspace }}\upstream\apps\desktop\.desktop-build\targets\win-x64\unsigned-artifacts"
+          $builtExe = Get-ChildItem -Path $artifactDir -Filter "deepseek-harness-*-win-x64-unsigned.exe" | Select-Object -First 1
+          if (-not $builtExe) { throw "Built installer not found in $artifactDir" }
+
+          $outDir = "${{ github.workspace }}\release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $version = $env:TARGET_VERSION
+          $finalName = "deepseek-harness-$version-win-x64.exe"
+          $finalExe = Join-Path $outDir $finalName
+          Copy-Item -LiteralPath $builtExe.FullName -Destination $finalExe -Force
+
+          $signedStatus = "не подписан (секреты WIN_SIGN_PFX_BASE64 / WIN_SIGN_PFX_PASSWORD не заданы)"
+          if ($env:WIN_SIGN_PFX_BASE64) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_SIGN_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            $args = @('sign', '/f', $pfxPath, '/fd', 'SHA256', '/tr', 'http://timestamp.digicert.com', '/td', 'SHA256', '/d', "DeepSeek Harness Desktop RU $version")
+            if ($env:WIN_SIGN_PFX_PASSWORD) { $args += @('/p', $env:WIN_SIGN_PFX_PASSWORD) }
+            $args += $finalExe
+            & $signtool @args
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            $signedStatus = "подписан сертификатом из секретов CI (с меткой времени DigiCert SHA-256)"
+          }
+
+          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $finalExe).Hash.ToLower()
+          $size = (Get-Item -LiteralPath $finalExe).Length
+          $fs = [IO.File]::OpenRead($finalExe)
+          try {
+            $sha512Bytes = [System.Security.Cryptography.SHA512]::Create().ComputeHash($fs)
+          } finally {
+            $fs.Dispose()
+          }
+          $sha512B64 = [Convert]::ToBase64String($sha512Bytes)
+          $releaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [IO.File]::WriteAllText((Join-Path $outDir "SHA256SUMS.txt"), "$sha256  $finalName`n", $utf8NoBom)
+
+          $feedYaml = @"
+          version: $version
+          files:
+            - url: $finalName
+              sha512: $sha512B64
+              size: $size
+          path: $finalName
+          sha512: $sha512B64
+          releaseDate: '$releaseDate'
+          "@
+          $feedYaml = $feedYaml + "`n"
+          [IO.File]::WriteAllText((Join-Path $outDir "stable.yml"), $feedYaml, $utf8NoBom)
+          [IO.File]::WriteAllText((Join-Path $outDir "develop.yml"), $feedYaml, $utf8NoBom)
+
+          $report = if (Test-Path "${{ github.workspace }}\ru-translation-report.md") {
+            Get-Content -Raw "${{ github.workspace }}\ru-translation-report.md"
+          } else { "" }
+
+          $notes = @"
+          Автоматическая русская сборка Windows-клиента **DeepSeek Harness $version** (на базе официального релиза ``deepseek-ai/deepseek-harness@${{ needs.check-upstream.outputs.upstream_tag }}``).
+
+          ### Параметры сборки
+          - **Обновление поверх предыдущих версий:** сохранён тот же ``AppId`` (``com.leostrange.deepseek-harness-ru``, GUID ``43d3d690-3b4d-5cc4-9bcd-7ac9ab443c04``) и встроенное автообновление через GitHub Releases (``stable.yml``).
+          - **Подпись:** $signedStatus.
+          - **SHA-256:** ``$sha256`` (также в ``SHA256SUMS.txt``).
+
+          $report
+          > Это независимая community-сборка, не официальный релиз DeepSeek.
+          "@
+          [IO.File]::WriteAllText((Join-Path $outDir "RELEASE_NOTES.md"), $notes, $utf8NoBom)
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "final_name=$finalName"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $outDir = "${{ github.workspace }}\release-out"
+          $exe = Join-Path $outDir "${{ steps.pack.outputs.final_name }}"
+          gh release create "${{ needs.check-upstream.outputs.release_tag }}" `
+            "$exe" `
+            "$outDir\stable.yml" `
+            "$outDir\develop.yml" `
+            "$outDir\SHA256SUMS.txt" `
+            --repo "${{ github.repository }}" `
+            --title "DeepSeek Harness Desktop RU ${{ needs.check-upstream.outputs.version }}" `
+            --notes-file "$outDir\RELEASE_NOTES.md" `
+            --latest
