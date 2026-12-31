@@ -44,8 +44,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: trial-windows-0.4.0-rc.2
-          path: |
-            apps/desktop/.desktop-build/**/*.exe
-            apps/desktop/dist/**/*.exe
+          path: apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/deepseek-harness-0.4.0-rc.2-win-x64-unsigned.exe
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
